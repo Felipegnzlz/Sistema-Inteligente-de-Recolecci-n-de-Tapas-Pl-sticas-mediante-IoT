@@ -1,0 +1,553 @@
+
+#include <LiquidCrystal.h> // Nueva librería para la pantalla
+#include <HX711.h>
+#include <Preferences.h>
+#include <Arduino.h>
+#include "LoRaWan_APP.h"
+#include <ESP32Servo.h>
+
+#define HX711_DOUT 19 //Bascula
+#define HX711_SCK  47 //Bascula
+#define PROB_PREMIO 20 //Rango de probabilidad para ganar premio
+
+#define LED_BLANCO 35 //Led integrado
+#define LED_AZUL 38 //Cable negro
+#define LED_VERDE 36 //Cable blanco
+#define LED_ROJO 37 //Cable azul
+#define BOTON_1  4  //Cable naranja
+#define BOTON_2  5  //Cable blanco
+#define BOTON_3  6  //Cable azul
+#define BOTON_4  7  //Cable amarillo
+#define SERVOMOTOR 46 //Cable azul
+#define SENSOR_CONTADOR 45 //Sensor ingreso tapas
+
+
+/* OTAA para*/
+uint8_t devEui[] = { 0x70, 0xB3, 0xD5, 0x7E, 0xD0, 0x07, 0x68, 0x99};
+uint8_t appEui[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00 };
+uint8_t appKey[] = { 0xC0, 0x26, 0xD3, 0xA0, 0xBE, 0xCC, 0xB0, 0xAD, 0xB9, 0x35, 0xDD, 0x11, 0xDC, 0xE7, 0x51, 0x2F};
+
+/* ABP para*/
+uint8_t nwkSKey[] = { 0x15, 0xb1, 0xd0, 0xef, 0xa4, 0x63, 0xdf, 0xbe, 0x3d, 0x11, 0x18, 0x1e, 0x1e, 0xc7, 0xda,0x85 };
+uint8_t appSKey[] = { 0xd7, 0x2c, 0x78, 0x75, 0x8c, 0xdc, 0xca, 0xbf, 0x55, 0xee, 0x4a, 0x77, 0x8d, 0x16, 0xef,0x67 };
+uint32_t devAddr =  ( uint32_t )0x007e6ae1;
+
+/*LoraWan channelsmask, default channels 0-7*/
+uint16_t userChannelsMask[6]={ 0xFF00,0x0000,0x0000,0x0000,0x0002,0x0000 };
+
+/*LoraWan region, select in arduino IDE tools*/
+LoRaMacRegion_t loraWanRegion = LORAMAC_REGION_AU915;
+
+/*LoraWan Class, Class A and Class C are supported*/
+DeviceClass_t  loraWanClass = CLASS_C;
+
+/*the application data transmission duty cycle.  value in [ms].*/
+uint32_t appTxDutyCycle = 60000;
+
+/*OTAA or ABP*/
+bool overTheAirActivation = true;
+
+/*ADR enable*/
+bool loraWanAdr = true;
+
+/* Indicates if the node is sending confirmed or unconfirmed messages */
+bool isTxConfirmed = true;
+
+/* Application port */
+uint8_t appPort = 2;
+
+uint8_t confirmedNbTrials = 4;
+
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+const float CALIBRACION_REAL = 490800.0;
+TaskHandle_t Task2;
+
+int Contador_tapa = 0;
+int Premios_dosificados = 0;
+int Ultimo_conteo_tapas = 0;
+int Ultimo_conteo_premios = 0;
+int Enviar_Tapas = 0;
+int Enviar_premios = 0;
+int aleatorio = 0;
+int bache = 0;
+
+float Peso_bascula;
+float Ultimo_peso = 0;
+float Enviar_peso = 0;
+
+unsigned long ultimoEvento = 0;
+unsigned long tiempoAntirrebote = 50;
+unsigned long ahora = 0;
+unsigned long Ultima_comparacion = 0;
+unsigned long tiempo_servo = 0;
+
+
+bool estadoAnterior = LOW;
+bool estadoActual = LOW;
+bool servoActivo = false;
+
+
+
+HX711 bascula;
+Preferences prefs; // Objeto para manejar la memoria persistente
+Servo servoPremio; // Objeto del motor
+
+long offsetGuardado = 0;
+// LCD: RS=1, E=2, D4=3, D5=21, D6=33, D7=34
+LiquidCrystal lcd(1, 2, 3, 21, 33, 34);
+
+
+void Tapa_detectada() {
+  Contador_tapa++;
+  Serial.print("Tapa detectada. Total: ");
+  Serial.println(Contador_tapa);
+  lcd.setCursor(6, 0);
+  lcd.print(Contador_tapa);
+
+  digitalWrite(LED_AZUL, HIGH);
+  delay(200);
+  digitalWrite(LED_AZUL, LOW);
+
+
+  int aleatorio = random(1, PROB_PREMIO + 1);
+
+  if (aleatorio == 1) {
+    Serial.println("🎉 ¡Posible premio detectado!");
+    digitalWrite(LED_VERDE,HIGH);
+    Premios_dosificados = Premios_dosificados + 1;
+    servoPremio.write(90);    // Abre la compuerta
+    tiempo_servo = millis();
+    lcd.setCursor(12, 0);
+    lcd.print(Premios_dosificados);
+    delay(300);
+    digitalWrite(LED_VERDE,LOW);
+  } else {
+    Serial.println("No hay premio para esta tapa.");
+  }
+}
+
+void Bascula_lectura(){
+  if (bascula.is_ready()) {
+    Peso_bascula = bascula.get_units(3);
+   
+    if (Peso_bascula < 0.002 && Peso_bascula > -0.002){
+
+      Peso_bascula = 0.000;
+      }
+      lcd.setCursor(0, 0);
+      lcd.print(Peso_bascula, 1); // Esto mostrará algo como "0.5 Kg"
+  }
+}
+
+
+void Verificar(){
+// Verificar incremento real de la bascula para enviar
+    Serial.println("verificando");
+    prefs.begin("bascula-data", false);
+    if (Peso_bascula > (Ultimo_peso + 0.01)) {
+      Enviar_peso = Peso_bascula - Ultimo_peso;
+      Ultimo_peso = Peso_bascula; // Actualizar variable RAM
+      prefs.putFloat("ultimoPeso", Ultimo_peso); // Guardar nuevo peso
+  }else{
+    Enviar_peso = 0;
+  }
+
+//Verificar incremento real del contador de tapas
+  if(Contador_tapa > Ultimo_conteo_tapas){
+    Enviar_Tapas = Contador_tapa - Ultimo_conteo_tapas;
+    Ultimo_conteo_tapas = Contador_tapa;
+    prefs.putInt("tapas", Ultimo_conteo_tapas);
+  }else{
+    Enviar_Tapas = 0;
+  }
+
+//Verificar incremento real del contador de premios
+  if(Premios_dosificados > Ultimo_conteo_premios){
+    Enviar_premios = Premios_dosificados - Ultimo_conteo_premios;
+    Ultimo_conteo_premios = Premios_dosificados;
+    prefs.putInt("premios", Ultimo_conteo_premios);
+  }else{
+    Enviar_premios = 0;
+  }
+  prefs.end();
+}
+
+
+void resetearCero() {
+  int opcion=0;
+  lcd.clear();
+  lcd.print("  Esta seguro?");
+  lcd.setCursor(0, 1);
+  lcd.print("1=SI | 2=NO");
+  delay(300);
+
+  while(opcion==0){
+    if(digitalRead(BOTON_1)==HIGH){ //Presionado opcion SI
+      opcion=1;
+      prefs.begin("bascula-data", false);
+      prefs.putLong("offset", 0); // Al ponerlo en 0, el próximo inicio hará tara nueva
+      prefs.putInt("tapas", 0);   // Reinicia el valor guardado de tapas
+      prefs.putInt("premios", 0); // Reinicia el valor guardado de premios
+      prefs.putFloat("ultimoPeso", 0); //Reinicia el valor guardado del peso
+      prefs.end();
+
+      Contador_tapa = 0;           // Limpia la variable de control de tapas en RAM
+      Premios_dosificados = 0;     // Limpia la variable de control de premios en RAM
+      Peso_bascula = 0.000;        // Fuerza el peso visual a cero temporalmente
+
+
+      Serial.println("Calibración borrada. Reinicia la placa para recalibrar.");
+      lcd.clear();
+      lcd.print("  Calibrancion");
+      lcd.setCursor(0, 1);
+      lcd.print("  Cargando.");
+      delay(350);
+      lcd.setCursor(0, 1);
+      lcd.print("  Cargando..");
+      delay(350);
+      lcd.setCursor(0, 1);
+      lcd.print("  Cargando...");
+      delay(350);
+      lcd.clear();
+      lcd.print("   Kg    Un   Un");
+      lcd.setCursor(0, 1);
+      lcd.print("1:Bache  2:Calib");
+    }
+
+    if(digitalRead(BOTON_2)==HIGH){ //Presionado opcion NO
+      opcion=2;
+    }
+  }
+  actualizarInterfazLCD();
+}
+
+
+void Generar_bache(){
+  int opcion=0;
+  lcd.clear();
+  lcd.print("  Esta seguro?");
+  lcd.setCursor(0, 1);
+  lcd.print("1=SI | 2=NO");
+  delay(300);
+
+  while(opcion==0){
+    if(digitalRead(BOTON_1)==HIGH){ //Presionado opcion SI
+      opcion=1;
+
+      // 1. Calcular las diferencias actuales antes de borrar para el envío que viene
+      if(Contador_tapa > Ultimo_conteo_tapas){
+        Enviar_Tapas = Contador_tapa - Ultimo_conteo_tapas;
+      } else {
+        Enviar_Tapas = 0;
+      }
+
+      if(Premios_dosificados > Ultimo_conteo_premios){
+        Enviar_premios = Premios_dosificados - Ultimo_conteo_premios;
+      } else {
+        Enviar_premios = 0;
+      }
+
+      if (Peso_bascula > (Ultimo_peso + 0.01)) {
+        Enviar_peso = Peso_bascula - Ultimo_peso;
+      } else {
+        Enviar_peso = 0;
+      }
+
+      // 2. Activar bandera de bache y forzar el envío inmediato de LoRaWAN
+      bache = 1;
+      deviceState = DEVICE_STATE_SEND;
+
+      // 3. Resetear las variables en la memoria persistente para el nuevo bache
+      prefs.begin("bascula-data", false);
+      prefs.putInt("tapas", 0);  
+      prefs.putInt("premios", 0);
+      prefs.putFloat("ultimoPeso", 0);
+      prefs.end();
+
+      // 4. Resetear los acumuladores locales en RAM
+      Contador_tapa = 0;
+      Premios_dosificados = 0;
+      Ultimo_conteo_tapas = 0;
+      Ultimo_conteo_premios = 0;
+      Ultimo_peso = 0;
+      Peso_bascula = 0.000;
+
+     
+      lcd.clear();
+      lcd.print("Generando bache");
+      lcd.setCursor(0, 1);
+      lcd.print("  Cargando.");
+      delay(350);
+      lcd.setCursor(0, 1);
+      lcd.print("  Cargando..");
+      delay(350);
+      lcd.setCursor(0, 1);
+      lcd.print("  Cargando...");
+      delay(350);
+    }
+
+    if(digitalRead(BOTON_2)==HIGH){//Presionado opcion NO
+      opcion=2;
+    }
+  }
+  actualizarInterfazLCD();
+}
+
+
+void actualizarInterfazLCD() {
+    lcd.clear();
+    lcd.print("   Kg    Un   Un");
+    lcd.setCursor(0, 1);
+    lcd.print("1:Bache  2:Calib");
+    lcd.setCursor(6, 0);
+    lcd.print(Contador_tapa);
+    lcd.setCursor(12, 0);
+    lcd.print(Premios_dosificados);
+}
+
+
+
+
+
+void setup() {
+  Serial.begin(115200);
+  Mcu.begin(HELTEC_BOARD,SLOW_CLK_TPYE);
+  pinMode(LED_BLANCO, OUTPUT);
+  pinMode(LED_AZUL, OUTPUT);
+  pinMode(LED_VERDE, OUTPUT);
+  pinMode(LED_ROJO, OUTPUT);
+
+  pinMode(BOTON_1, INPUT);
+  pinMode(BOTON_2, INPUT);
+  pinMode(BOTON_3, INPUT);
+  pinMode(BOTON_4, INPUT);
+  pinMode(SENSOR_CONTADOR, INPUT);
+ 
+  servoPremio.attach(SERVOMOTOR);
+  servoPremio.write(0);
+
+  lcd.begin(16, 2);
+  delay(500);
+  lcd.clear();
+  digitalWrite(LED_AZUL, HIGH);
+  delay(500);
+  digitalWrite(LED_AZUL, LOW);
+  delay(500);
+  digitalWrite(LED_AZUL, HIGH);
+  delay(500);
+  digitalWrite(LED_AZUL, LOW);
+  delay(500);
+  lcd.print("Recolectora-V2.0");
+  lcd.setCursor(0, 1);
+  lcd.print("  Cargando.");
+
+  digitalWrite(LED_VERDE, HIGH);
+  delay(500);
+  digitalWrite(LED_VERDE, LOW);
+  delay(500);
+  digitalWrite(LED_VERDE, HIGH);
+  delay(500);
+  digitalWrite(LED_VERDE, LOW);
+  delay(500);
+  lcd.setCursor(0, 1);
+  lcd.print("  Cargando..");
+
+  digitalWrite(LED_ROJO, HIGH);
+  delay(500);
+  digitalWrite(LED_ROJO, LOW);
+  delay(500);
+  digitalWrite(LED_ROJO, HIGH);
+  delay(500);
+  digitalWrite(LED_ROJO, LOW);
+  lcd.setCursor(0, 1);
+  lcd.print("  Cargando...");
+
+  digitalWrite(LED_ROJO, LOW);
+  digitalWrite(LED_VERDE, LOW);
+  digitalWrite(LED_AZUL, LOW);
+ 
+  bascula.begin(HX711_DOUT, HX711_SCK);
+  bascula.set_scale(CALIBRACION_REAL);
+
+  Serial.println("\n--- SISTEMA CON MEMORIA PERSISTENTE ---");
+
+  // Abrir la memoria en modo lectura/escritura
+  prefs.begin("bascula-data", false);
+
+  // Intentar leer el valor de la tara guardada (0 es el valor por defecto si no existe)
+  offsetGuardado = prefs.getLong("offset", 0);
+
+  if (offsetGuardado == 0) {
+    Serial.println("No hay calibración previa. Realizando TARA inicial...");
+    Serial.println("Asegúrate de que la báscula esté VACÍA.");
+    delay(3000);
+   
+    while (!bascula.is_ready()) delay(10);
+   
+    bascula.tare(40); // Realiza la tara
+    offsetGuardado = bascula.get_offset(); // Obtiene el valor crudo del cero
+   
+    // Guardar el valor en la memoria flash para el próximo reinicio
+    prefs.putLong("offset", offsetGuardado);
+    Serial.println("Tara guardada en memoria flash.");
+  } else {
+    Serial.println("Cargando TARA desde la memoria...");
+    bascula.set_offset(offsetGuardado); // Aplica el cero guardado
+    Serial.print("Offset cargado: ");
+    Serial.println(offsetGuardado);
+  }
+
+  // Cargar ultimo peso
+  Ultimo_peso = prefs.getFloat("ultimoPeso", 0);
+
+  // Cargar contador de tapas
+  Ultimo_conteo_tapas = prefs.getInt("tapas", 0);
+  Contador_tapa = Ultimo_conteo_tapas;
+
+  // Cargar premios dosificados
+  Ultimo_conteo_premios = prefs.getInt("premios", 0);
+  Premios_dosificados = Ultimo_conteo_premios;
+
+  prefs.end(); // Cerrar la memoria
+  Serial.println("--- BASCULA LISTA ---");
+  lcd.clear();
+  lcd.print("   Kg    Un   Un");
+  lcd.setCursor(0, 1);
+  lcd.print("1:Bache  2:Calib");
+  lcd.setCursor(6, 0);
+  lcd.print(Contador_tapa);
+  lcd.setCursor(12, 0);
+  lcd.print(Premios_dosificados);
+
+  xTaskCreatePinnedToCore(
+    loop2, "Task_2", 3000, NULL, 1, &Task2, 0);
+ 
+}
+
+
+static void prepareTxFrame( uint8_t port )
+{
+    appDataSize = 7;
+   
+      // 1. Contador de tapas (0 a 65535)
+      appData[0] = (uint8_t)(Enviar_Tapas >> 8);
+      appData[1] = (uint8_t)(Enviar_Tapas);
+   
+   
+      // 2. Premios dosificados (0 a 65535)
+      appData[2] = (uint8_t)(Enviar_premios >> 8);
+      appData[3] = (uint8_t)(Enviar_premios);      
+
+   
+      // 3. Peso de la báscula
+     
+     
+      int16_t pesoEnviar = (int16_t)(Enviar_peso * 100);
+      appData[4] = (uint8_t)(pesoEnviar >> 8);
+      appData[5] = (uint8_t)(pesoEnviar);
+
+
+      // 4. Bandera de reporte de bache
+      appData[6] = (uint8_t)bache;
+
+    // Feedback en el monitor serie para pruebas
+    Serial.println("--- Preparando Paquete LoRa ---");
+    Serial.printf("Tapas: %d | Premios: %d | Peso: %.2f Kg\n", Enviar_Tapas, Enviar_premios, Enviar_peso);
+
+    if (bache == 1) {
+       bache = 0;
+    }
+
+}
+
+
+
+
+void loop2(void *parameter) {
+  for (;;) {
+    Bascula_lectura();
+    estadoActual = digitalRead(SENSOR_CONTADOR);
+    ahora = millis();
+
+    if (estadoActual == HIGH && estadoAnterior == LOW) {
+
+      if (ahora - ultimoEvento > tiempoAntirrebote) {
+        Tapa_detectada();
+        ultimoEvento = ahora;
+      }
+    }
+
+    estadoAnterior = estadoActual;
+
+
+    if (servoActivo && (ahora - tiempo_servo > 600)) {
+      servoPremio.write(0);  // Cierra compuerta
+      servoActivo = false;
+    }
+
+    if (digitalRead(BOTON_1) == HIGH) {
+      Generar_bache();
+    }
+
+    if (digitalRead(BOTON_2) == HIGH) {
+      resetearCero();
+    }
+
+    /*if(ahora - Ultima_comparacion > 30000){
+     
+      Ultima_comparacion = ahora;
+    }*/
+
+    vTaskDelay(20 / portTICK_PERIOD_MS);
+  }
+}
+
+
+void loop() {
+  switch( deviceState )
+  {
+    case DEVICE_STATE_INIT:
+    {
+#if(LORAWAN_DEVEUI_AUTO)
+      LoRaWAN.generateDeveuiByChipID();
+#endif
+      LoRaWAN.init(loraWanClass,loraWanRegion);
+      //both set join DR and DR when ADR off
+      LoRaWAN.setDefaultDR(3);
+      break;
+    }
+    case DEVICE_STATE_JOIN:
+    {
+      LoRaWAN.join();
+      break;
+    }
+    case DEVICE_STATE_SEND:
+    {  
+      Verificar();
+        prepareTxFrame( appPort );
+        LoRaWAN.send();
+      deviceState = DEVICE_STATE_CYCLE;
+      break;
+    }
+    case DEVICE_STATE_CYCLE:
+    {
+      // Schedule next packet transmission
+      txDutyCycleTime = appTxDutyCycle + randr( -APP_TX_DUTYCYCLE_RND, APP_TX_DUTYCYCLE_RND );
+      LoRaWAN.cycle(txDutyCycleTime);
+      deviceState = DEVICE_STATE_SLEEP;
+      break;
+    }
+    case DEVICE_STATE_SLEEP:
+    {
+      LoRaWAN.sleep(loraWanClass);
+      break;
+    }
+    default:
+    {
+      deviceState = DEVICE_STATE_INIT;
+      break;
+    }
+  }
+
+}
