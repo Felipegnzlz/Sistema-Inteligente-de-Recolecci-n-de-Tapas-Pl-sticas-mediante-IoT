@@ -93,4 +93,4 @@ El sistema también permite generar ciclos de recolección, almacenar los regist
 
 # Autores
 
-Proyecto desarrollado en el programa de Ingeniería Electrónica de la Unidad Central del Valle del Cauca (UCEVA).
+Proyecto desarrollado en el programa de Ingeniería Electrónica de la Unidad Central del Valle del Cauca (UCEVA) por los estudiantes Jose Alejandro Gonzalez Escobar y Andres Felipe Gonzalez Villegas.
